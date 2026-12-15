@@ -37,6 +37,13 @@ const StarkFingerId kFingerIds[6] = {
     STARK_FINGER_ID_MIDDLE, STARK_FINGER_ID_RING, STARK_FINGER_ID_PINKY,
 };
 
+// Fingertip sensors are read every this many loops: each read is one more Modbus transaction on
+// the serial line the motor writes and reads share, so it slows the motor loop.
+constexpr int kTouchEvery = 2;
+constexpr uint8_t kAllFingertips = 0x1F;  // thumb, index, middle, ring, pinky
+// The hand's touch protocol says a calibrated fingertip's readings are invalid for this long.
+constexpr auto kTouchSettle = std::chrono::seconds(2);
+
 // ------------------ Utility ------------------
 std::vector<std::string> getAvailableSerialPorts() {
     std::vector<std::string> ports;
@@ -231,8 +238,59 @@ void hold_rest_pose(DeviceHandler* handle, uint8_t slave_id,
     free_motor_status_data(status);
 }
 
+// Revo2 Touch: one capacitive sensor per fingertip, thumb to pinky, published as five MotorState_
+// entries so every reader that decodes the hand's state decodes these too: q the normal force (N),
+// dq the tangential force (N), ddq its direction (degrees, 0 toward the tip, -1 with none),
+// tau_est the proximity (raw counts), lost the whole sensor status word, packet counter included
+// (uint32, where mode's byte would cut it). Revo2 fills only the first of the SDK's three
+// channels per field.
+void publish_touch(DeviceHandler* handle, uint8_t slave_id,
+                   unitree::robot::RealTimePublisher<unitree_go::msg::dds_::MotorStates_>* touch,
+                   const std::string& ns, int& failures) {
+    CTouchFingerData* data = stark_get_touch_status(handle, slave_id);
+    if (!data) {
+        if (failures++ % 100 == 0) spdlog::warn("{} fingertip read failed ({} so far)", ns, failures);
+        return;
+    }
+    if (touch->trylock()) {
+        for (int i = 0; i < 5; ++i) {
+            const CTouchFingerItem& f = data->items[i];
+            auto& s = touch->msg_.states()[i];
+            s.q()       = f.normal_force1 / 100.f;
+            s.dq()      = f.tangential_force1 / 100.f;
+            s.ddq()     = f.tangential_direction1 == 0xFFFF ? -1.f : static_cast<float>(f.tangential_direction1);
+            s.tau_est() = static_cast<float>(f.self_proximity1);
+            s.lost()    = f.status;
+        }
+        touch->unlockAndPublish();
+    }
+    free_touch_finger_data(data);
+}
+
+// Clears a fingertip's stuck raw value (status bit 1) with the reset and its idle force offset
+// (bit 2, its force frozen until calibrated) with the calibration. Both zero against whatever
+// touches the fingertips now, so nothing may; readings are invalid for kTouchSettle after.
+void zero_fingertips(DeviceHandler* handle, uint8_t slave_id) {
+    stark_reset_touch_sensor(handle, slave_id, kAllFingertips);
+    stark_calibrate_touch_sensor(handle, slave_id, kAllFingertips);
+}
+
+// A topic each message of which is one request, whatever it carries.
+class Requests : public unitree::robot::SubscriptionBase<unitree_go::msg::dds_::MotorCmds_> {
+public:
+    using unitree::robot::SubscriptionBase<unitree_go::msg::dds_::MotorCmds_>::SubscriptionBase;
+    // Whether one came since the last call.
+    bool take() { return pending_.exchange(false); }
+
+protected:
+    void post_communication() override { pending_ = true; }
+
+private:
+    std::atomic<bool> pending_{false};
+};
+
 // Worker thread for each hand
-void hand_worker(DeviceHandler* handle, uint8_t slave_id, const std::string& ns) {
+void hand_worker(DeviceHandler* handle, uint8_t slave_id, const std::string& ns, bool has_touch) {
     spdlog::info("🚀 Starting worker for {} (slave {})", ns, (int)slave_id);
 
     // DDS setup
@@ -242,8 +300,28 @@ void hand_worker(DeviceHandler* handle, uint8_t slave_id, const std::string& ns)
     auto lowstate = std::make_unique<unitree::robot::RealTimePublisher<unitree_go::msg::dds_::MotorStates_>>("rt/brainco/" + ns + "/state");
     lowstate->msg_.states().resize(6);
 
+    // No raw channels: the SDK's raw read assumes Revo1's layout, and on a Revo2 its Rust code
+    // panics, which aborts this whole process.
+    std::unique_ptr<unitree::robot::RealTimePublisher<unitree_go::msg::dds_::MotorStates_>> touch;
+    // rt/brainco/<side>/touch_calibrate: zero the fingertips again, as at start, whenever asked.
+    // The sender holds the hand open and clear of everything first; the hand itself is not moved.
+    std::unique_ptr<Requests> calibrate;
+    auto touch_from = std::chrono::steady_clock::now();
+    if (has_touch) {
+        stark_enable_touch_sensor(handle, slave_id, kAllFingertips);
+        // Enabled alone, a fingertip can come up flagged and never move. The service must start
+        // with nothing touching them.
+        zero_fingertips(handle, slave_id);
+        touch_from += kTouchSettle;
+        calibrate = std::make_unique<Requests>("rt/brainco/" + ns + "/touch_calibrate");
+        touch = std::make_unique<unitree::robot::RealTimePublisher<unitree_go::msg::dds_::MotorStates_>>("rt/brainco/" + ns + "/touch");
+        touch->msg_.states().resize(5);
+        spdlog::info("{} fingertip sensors on, reset and calibrated, published every {} loops", ns, kTouchEvery);
+    }
+
     std::array<drive::Finger, 6> fingers{};
     std::array<bool, 6> released{};
+    int loops = 0, touch_failures = 0;
     // Latched: once commanded, a stream that goes quiet leaves the hand at its last command,
     // so a dead FSM or multiplexer never drops what a hand carries.
     bool commanded = false;
@@ -268,6 +346,14 @@ void hand_worker(DeviceHandler* handle, uint8_t slave_id, const std::string& ns)
             update_finger(handle, slave_id, lowcmd.get(), lowstate.get(), ns, fingers);
             released.fill(false);
         }
+        ++loops;
+        if (calibrate && calibrate->take()) {
+            zero_fingertips(handle, slave_id);
+            touch_from = std::chrono::steady_clock::now() + kTouchSettle;
+            spdlog::info("{} fingertip sensors reset and calibrated on request", ns);
+        }
+        if (touch && loops % kTouchEvery == 0 && std::chrono::steady_clock::now() >= touch_from)
+            publish_touch(handle, slave_id, touch.get(), ns, touch_failures);
         auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - start_time).count();
         int sleep_us = 10000 - static_cast<int>(elapsed_us); // 100Hz
         if (sleep_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
@@ -295,8 +381,8 @@ int main(int argc, char** argv) {
     HandConnection right_conn = find_hand(available_ports, R_id, {SkuType::SKU_TYPE_SMALL_RIGHT, SkuType::SKU_TYPE_MEDIUM_RIGHT}, "right");
 
     std::thread left_thread, right_thread;
-    if (left_conn.handle)  left_thread  = std::thread(hand_worker, left_conn.handle, L_id, "left");
-    if (right_conn.handle) right_thread = std::thread(hand_worker, right_conn.handle, R_id, "right");
+    if (left_conn.handle)  left_thread  = std::thread(hand_worker, left_conn.handle, L_id, "left", stark_uses_revo2_touch_api(left_conn.info->hardware_type));
+    if (right_conn.handle) right_thread = std::thread(hand_worker, right_conn.handle, R_id, "right", stark_uses_revo2_touch_api(right_conn.info->hardware_type));
 
     if (left_thread.joinable())  left_thread.join();
     if (right_thread.joinable()) right_thread.join();
