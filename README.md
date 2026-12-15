@@ -25,6 +25,7 @@ The dexterous hand is controlled via serial communication, and the manufacturer 
 In this repository, we convert serial messages into DDS messages so they can be used with [unitree_sdk2](https://github.com/unitreerobotics/unitree_sdk2) or [unitree_sdk2_python](https://github.com/unitreerobotics/unitree_sdk2_python).
 
 - Each hand (left or right) is controlled by a USB-to-serial device, and each generates a pair of topics: `rt/brainco/(left or right)/(cmd or state)`.
+- A finger whose command carries `mode = 2` is driven with PWM 0 once it is written, and its state reports `mode = 4` while it stays off: the gear train holds it and it draws nothing. `thumb_aux` is positioned whatever its mode says. A rest (`mode = 1`) overrides it, and the next command starts every finger driven again.
 
 - The position and speed of the fingers are normalized to the [0, 1] range.
 
