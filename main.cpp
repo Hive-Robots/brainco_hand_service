@@ -43,6 +43,9 @@ constexpr int kTouchEvery = 2;
 constexpr uint8_t kAllFingertips = 0x1F;  // thumb, index, middle, ring, pinky
 // The hand's touch protocol says a calibrated fingertip's readings are invalid for this long.
 constexpr auto kTouchSettle = std::chrono::seconds(2);
+// A requested grip current is re-written only when it moved this much: each write dips the
+// finger's current for a few milliseconds.
+constexpr int16_t kCurrentStep = 10;
 
 // ------------------ Utility ------------------
 std::vector<std::string> getAvailableSerialPorts() {
@@ -132,6 +135,7 @@ void publish_status(const CMotorStatusData* status,
 void update_finger(DeviceHandler* handle, uint8_t slave_id,
                    unitree::robot::SubscriptionBase<unitree_go::msg::dds_::MotorCmds_>* lowcmd,
                    unitree::robot::RealTimePublisher<unitree_go::msg::dds_::MotorStates_>* lowstate,
+                   unitree::robot::SubscriptionBase<unitree_go::msg::dds_::MotorCmds_>* grip,
                    const std::string& ns, std::array<drive::Finger, 6>& fingers) {
     // Per finger, one of three drives, chosen in drive.h. Position+speed alone can't tell
     // "stalled against an object" from "stalled against its own end-stop" -- both max out
@@ -158,11 +162,25 @@ void update_finger(DeviceHandler* handle, uint8_t slave_id,
 
     for (int i = 0; i < 6; ++i) speeds[i] = std::max<uint16_t>(speeds[i], 1);  // API requires speed >= 1
 
+    // Per finger, the current a grip is held at: the default, unless rt/brainco/<side>/grip_current
+    // (its tau, 1.0 = 1000) has spoken within the last second. Never above the default, so that
+    // topic can only weaken a grip; it bypasses the FSM, which relays q, dq and mode only.
+    int16_t currents[6];
+    const bool steered = !grip->isTimeout() && grip->msg_.cmds().size() == 6;
+    for (int i = 0; i < 6; ++i) {
+        const float ceiling = drive::kGripCurrent[i] / 1000.f;
+        const float asked = steered ? grip->msg_.cmds()[i].tau() : ceiling;
+        currents[i] = static_cast<int16_t>(std::clamp(asked, 0.f, ceiling) * 1000.f);
+    }
+
     std::array<drive::Write, 6> writes;
     bool all_positioned = true;
     for (int i = 0; i < 6; ++i) {
         const bool was_off = fingers[i].off;
         writes[i] = drive::choose(fingers[i], positions[i], modes[i], kFingerIds[i] == STARK_FINGER_ID_THUMB_AUX);
+        if (writes[i] == drive::Write::kNone && fingers[i].in_current &&
+            std::abs(currents[i] - fingers[i].current) >= kCurrentStep)
+            writes[i] = drive::Write::kCurrent;
         if (fingers[i].in_current || fingers[i].off) all_positioned = false;
         if (fingers[i].off != was_off) spdlog::info("{} finger {}: drive {}", ns, i, fingers[i].off ? "off" : "on");
     }
@@ -180,7 +198,8 @@ void update_finger(DeviceHandler* handle, uint8_t slave_id,
                     stark_set_finger_position_with_speed(handle, slave_id, kFingerIds[i], positions[i], speeds[i]);
                     break;
                 case drive::Write::kCurrent:
-                    stark_set_finger_current(handle, slave_id, kFingerIds[i], drive::kGripCurrent);
+                    stark_set_finger_current(handle, slave_id, kFingerIds[i], currents[i]);
+                    fingers[i].current = currents[i];
                     break;
                 case drive::Write::kPwmOff:
                     stark_set_finger_pwm(handle, slave_id, kFingerIds[i], 0);
@@ -300,6 +319,9 @@ void hand_worker(DeviceHandler* handle, uint8_t slave_id, const std::string& ns,
     auto lowstate = std::make_unique<unitree::robot::RealTimePublisher<unitree_go::msg::dds_::MotorStates_>>("rt/brainco/" + ns + "/state");
     lowstate->msg_.states().resize(6);
 
+    auto grip = std::make_shared<unitree::robot::SubscriptionBase<unitree_go::msg::dds_::MotorCmds_>>("rt/brainco/" + ns + "/grip_current");
+    grip->set_timeout_ms(1000);
+
     // No raw channels: the SDK's raw read assumes Revo1's layout, and on a Revo2 its Rust code
     // panics, which aborts this whole process.
     std::unique_ptr<unitree::robot::RealTimePublisher<unitree_go::msg::dds_::MotorStates_>> touch;
@@ -343,7 +365,7 @@ void hand_worker(DeviceHandler* handle, uint8_t slave_id, const std::string& ns,
             const bool timed_out = std::chrono::steady_clock::now() - rest_since >= kRestReleaseAfter;
             hold_rest_pose(handle, slave_id, lowstate.get(), fingers, released, timed_out);
         } else {
-            update_finger(handle, slave_id, lowcmd.get(), lowstate.get(), ns, fingers);
+            update_finger(handle, slave_id, lowcmd.get(), lowstate.get(), grip.get(), ns, fingers);
             released.fill(false);
         }
         ++loops;
