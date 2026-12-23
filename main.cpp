@@ -360,22 +360,31 @@ void publish_touch(DeviceHandler* handle, uint8_t slave_id,
     free_touch_finger_data(data);
 }
 
-// Clears a fingertip's stuck raw value (status bit 1) with the reset and its idle force offset
-// (bit 2, its force frozen until calibrated) with the calibration. Both zero against whatever
-// touches the fingertips now, so the hand is opened first; readings are invalid for
-// kTouchSettle after.
-void zero_fingertips(DeviceHandler* handle, uint8_t slave_id) {
-    stark_reset_touch_sensor(handle, slave_id, kAllFingertips);
-    stark_calibrate_touch_sensor(handle, slave_id, kAllFingertips);
+// Each fingertip's status, low byte per tip thumb to pinky: 0 healthy, bit 1 a stuck raw value
+// (cleared by the reset), bit 2 its force frozen at zero until calibrated. -1 for a failed read.
+std::array<int, 5> fingertip_status(DeviceHandler* handle, uint8_t slave_id) {
+    std::array<int, 5> out;
+    out.fill(-1);
+    if (CTouchFingerData* data = stark_get_touch_status(handle, slave_id)) {
+        for (int i = 0; i < 5; ++i) out[i] = data->items[i].status & 0xFF;
+        free_touch_finger_data(data);
+    }
+    return out;
 }
 
-// Zeroing the fingertips: the hand opens, they are zeroed once it is open, and it stays open
-// until their readings are valid again. The rest pose is a closed fist, so a hand that rested
-// before the server started, or rests when asked, presses its fingertips into the palm.
-enum class Zeroing { kIdle, kOpening, kSettling };
+// Zeroing the fingertips: the hand opens, the sensors are reset, then calibrated, and the hand
+// stays open until their readings are valid again. The rest pose is a closed fist, so a hand
+// that rested before the server started, or rests when asked, presses its fingertips into the
+// palm. A calibrate sent right after the reset left every fingertip frozen (bit 2) on the
+// robot, so the reset gets kResetWait to finish first.
+enum class Zeroing { kIdle, kOpening, kResetting, kSettling };
 constexpr uint16_t kOpenPose[6] = {0, 0, 0, 0, 0, 0};
 constexpr uint16_t kOpenSpeed = 300;  // the rest's speed: someone may be holding the hand
 constexpr int kOpenTol = 20;          // normalized position (0-1000)
+// Open on this many reads in a row: on the robot the first status read after the server started
+// showed a resting fist as open.
+constexpr int kOpenReads = 10;
+constexpr auto kResetWait = std::chrono::seconds(1);
 // At kOpenSpeed the hand opens well inside this; a finger still short of open is blocked by
 // something that would then be zeroed as no touch, so the zeroing is abandoned instead.
 constexpr auto kOpenTimeout = std::chrono::seconds(5);
@@ -428,6 +437,7 @@ void hand_worker(DeviceHandler* handle, uint8_t slave_id, const std::string& ns,
     auto touch_from = std::chrono::steady_clock::now();
     auto zeroing = Zeroing::kIdle;
     auto zeroing_since = std::chrono::steady_clock::now();
+    int open_reads = 0;
     if (has_touch) {
         stark_enable_touch_sensor(handle, slave_id, kAllFingertips);
         // Enabled alone, a fingertip can come up flagged and never move, so they are zeroed at
@@ -478,6 +488,7 @@ void hand_worker(DeviceHandler* handle, uint8_t slave_id, const std::string& ns,
             } else {
                 zeroing = Zeroing::kOpening;
                 zeroing_since = std::chrono::steady_clock::now();
+                open_reads = 0;
                 touch_from = std::chrono::steady_clock::time_point::max();
                 spdlog::info("{} hand opening to zero its fingertips", ns);
             }
@@ -485,21 +496,32 @@ void hand_worker(DeviceHandler* handle, uint8_t slave_id, const std::string& ns,
         if (zeroing != Zeroing::kIdle) {
             stark_set_finger_positions_and_speeds(handle, slave_id, kOpenPose, std::array<uint16_t, 6>{
                 kOpenSpeed, kOpenSpeed, kOpenSpeed, kOpenSpeed, kOpenSpeed, kOpenSpeed}.data(), 6);
-            bool open = false;
+            std::array<int, 6> at{};
             if (auto status = stark_get_motor_status(handle, slave_id)) {
-                open = true;
-                for (int i = 0; i < 6; ++i) open = open && std::abs(status->positions[i] - kOpenPose[i]) <= kOpenTol;
+                bool open = true;
+                for (int i = 0; i < 6; ++i) {
+                    at[i] = status->positions[i];
+                    open = open && std::abs(status->positions[i] - kOpenPose[i]) <= kOpenTol;
+                }
+                open_reads = open ? open_reads + 1 : 0;
                 publish_status(status, hand, lowstate.get());
                 free_motor_status_data(status);
+            } else {
+                open_reads = 0;
             }
             const auto t = std::chrono::steady_clock::now();
             bool done = false;
-            if (zeroing == Zeroing::kOpening && open) {
-                zero_fingertips(handle, slave_id);
-                zeroing = Zeroing::kSettling;
+            if (zeroing == Zeroing::kOpening && open_reads >= kOpenReads) {
+                stark_reset_touch_sensor(handle, slave_id, kAllFingertips);
+                spdlog::info("{} hand open after {:.2f} s (positions {}); fingertips reset", ns,
+                             std::chrono::duration<double>(t - zeroing_since).count(), fmt::join(at, " "));
+                zeroing = Zeroing::kResetting;
                 zeroing_since = t;
+            } else if (zeroing == Zeroing::kResetting && t - zeroing_since >= kResetWait) {
+                stark_calibrate_touch_sensor(handle, slave_id, kAllFingertips);
+                zeroing = Zeroing::kSettling;
                 touch_from = t + kTouchSettle;
-                spdlog::info("{} fingertips zeroed", ns);
+                spdlog::info("{} fingertips calibrated", ns);
             } else if (zeroing == Zeroing::kOpening && t - zeroing_since >= kOpenTimeout) {
                 touch_from = t;  // readings resume against the zero they had
                 done = true;
@@ -507,6 +529,10 @@ void hand_worker(DeviceHandler* handle, uint8_t slave_id, const std::string& ns,
                               std::chrono::duration_cast<std::chrono::seconds>(kOpenTimeout).count());
             } else if (zeroing == Zeroing::kSettling && t >= touch_from) {
                 done = true;
+                const auto tips = fingertip_status(handle, slave_id);
+                const bool healthy = std::all_of(tips.begin(), tips.end(), [](int v) { return v == 0; });
+                if (healthy) spdlog::info("{} fingertips zeroed, every status 0", ns);
+                else spdlog::warn("{} fingertips zeroed, status thumb to pinky {} (2 stuck, 4 frozen, -1 unread)", ns, fmt::join(tips, " "));
             }
             if (done) {
                 // Back to the state before: every finger is driven afresh, so a rest closes
