@@ -1,0 +1,16 @@
+name: Unit tests
+
+on:
+  push:
+    branches: [ hive ]
+  pull_request:
+    branches: [ hive ]
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run the unit tests
+        run: ./test/run_tests.sh
